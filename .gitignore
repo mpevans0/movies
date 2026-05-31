@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local secrets / environment
+.env
+
+# Generated TMDB lookup cache
+.tmdb_cache.json
