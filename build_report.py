@@ -3,7 +3,13 @@
 For every film in the CSV this:
   1. looks it up on TMDB (validating by year and director),
   2. fetches US streaming / rent / buy availability,
-  3. writes a simple HTML table with a "Where to watch" link.
+  3. writes a sortable/filterable HTML table with a "Where to watch" link.
+
+The report includes the Criterion Spine # and an "On my services" column that
+flags films available on the subscriptions you mark in services.json. Every
+subscription service seen across the films is added to services.json (as false)
+on each run; edit that file to record what you pay for, then re-run. Columns are
+click-to-sort and a checkbox filters down to films on your services.
 
 TMDB does not expose rental/purchase *prices*, so the report shows which
 services offer each option plus a link to the page where prices are listed.
@@ -28,11 +34,12 @@ from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
 
-from movies import fetch_details, fetch_providers, find_director, search_movie
+from movies import API_V3, fetch_details, fetch_providers, find_director, search_movie
 
 CSV_PATH = "Criterion_Collection.csv"
 HTML_PATH = "movies.html"
 CACHE_PATH = ".tmdb_cache.json"
+SERVICES_PATH = "services.json"
 MAX_WORKERS = 8
 
 
@@ -59,9 +66,10 @@ def read_films(csv_path: str) -> list[dict]:
         title = (row.get("Title") or "").strip()
         director = (row.get("Director") or "").strip()
         year = (row.get("Year") or "").strip()
+        spine = (row.get("Spine #") or "").strip()
         if not title or not director or not year:
             continue  # box-set header / anthology row -> skip
-        films.append({"title": title, "director": director, "year": year})
+        films.append({"title": title, "director": director, "year": year, "spine": spine})
     return films
 
 
@@ -116,7 +124,7 @@ def resolve_film(session: requests.Session, film: dict) -> dict | None:
 
     # Fallback: broaden search and score the top few candidates.
     params = {"query": film["title"]}
-    resp = session.get("https://api.themoviedb.org/3/search/movie", params=params, timeout=10)
+    resp = session.get(f"{API_V3}/search/movie", params=params, timeout=10)
     resp.raise_for_status()
     for cand in resp.json().get("results", [])[:3]:
         details = fetch_details(session, cand["id"])
@@ -153,13 +161,49 @@ def save_cache(cache: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Streaming services the user subscribes to (services.json)
+# --------------------------------------------------------------------------- #
+_SERVICES_COMMENT = (
+    "Set a service to true for each subscription you pay for, then re-run "
+    "`python build_report.py`. This list auto-expands: every subscription "
+    "(flatrate) service found across the films in your region is added here "
+    "(as false) on each run, while your existing choices are kept. Names must "
+    "match TMDB exactly, so letting the script fill in the list is most reliable."
+)
+
+
+def load_services() -> dict:
+    if os.path.exists(SERVICES_PATH):
+        with open(SERVICES_PATH, encoding="utf-8") as handle:
+            return json.load(handle)
+    return {"_comment": _SERVICES_COMMENT, "services": {}}
+
+
+def update_services(doc: dict, seen_names: list[str]) -> dict:
+    """Add any newly seen services as false; preserve existing selections."""
+    doc.setdefault("_comment", _SERVICES_COMMENT)
+    services = doc.setdefault("services", {})
+    for name in seen_names:
+        services.setdefault(name, False)
+    # Keep the map alphabetised so the file is easy to scan/edit.
+    doc["services"] = {name: services[name] for name in sorted(services)}
+    return doc
+
+
+def save_services(doc: dict) -> None:
+    with open(SERVICES_PATH, "w", encoding="utf-8") as handle:
+        json.dump(doc, handle, indent=2)
+        handle.write("\n")
+
+
+# --------------------------------------------------------------------------- #
 # HTML rendering
 # --------------------------------------------------------------------------- #
 def providers_text(entries: list[dict]) -> str:
     return ", ".join(html.escape(p["provider_name"]) for p in entries) if entries else "—"
 
 
-def render_html(rows: list[dict], region: str) -> str:
+def render_html(rows: list[dict], region: str, subscribed: set) -> str:
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     body = []
     for r in rows:
@@ -173,17 +217,34 @@ def render_html(rows: list[dict], region: str) -> str:
             if link else "—"
         )
         flag = "" if r["validated"] else ' <span class="warn" title="Year/director did not fully match">?</span>'
+
+        # "On my services": the subscription (flatrate) services I pay for that carry this film.
+        mine = [p["provider_name"] for p in watch.get("flatrate", []) if p["provider_name"] in subscribed]
+        mine_cell = ", ".join(html.escape(n) for n in mine) if mine else "—"
+
+        spine = r.get("spine", "")
+        spine_sort = spine if spine.isdigit() else ""  # numeric sort key (blank sorts last)
+
         body.append(
-            "<tr>"
+            f'<tr data-mine="{1 if mine else 0}">'
+            f'<td data-sort="{spine_sort}">{html.escape(spine)}</td>'
             f"<td>{html.escape(r['title'])}{flag}</td>"
             f"<td>{html.escape(r['director'])}</td>"
             f"<td>{html.escape(r['year'])}</td>"
             f"<td>{stream}</td>"
             f"<td>{rent}</td>"
             f"<td>{buy}</td>"
+            f'<td class="mine" data-sort="{len(mine)}">{mine_cell}</td>'
             f"<td>{link_cell}</td>"
             "</tr>"
         )
+
+    subscribed_note = (
+        "Matching against: <strong>" + html.escape(", ".join(sorted(subscribed))) + "</strong>."
+        if subscribed
+        else "No services selected yet &mdash; set some to <code>true</code> in "
+        "<code>services.json</code> and re-run to populate <em>On my services</em>."
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -193,11 +254,16 @@ def render_html(rows: list[dict], region: str) -> str:
 <style>
   body {{ font-family: system-ui, sans-serif; margin: 2rem; color: #1a1a1a; }}
   h1 {{ margin-bottom: 0.25rem; }}
-  .meta {{ color: #666; margin-bottom: 1.5rem; font-size: 0.9rem; }}
+  .meta {{ color: #666; margin-bottom: 1rem; font-size: 0.9rem; }}
+  .controls {{ margin-bottom: 1rem; font-size: 0.9rem; }}
   table {{ border-collapse: collapse; width: 100%; }}
   th, td {{ border: 1px solid #ddd; padding: 6px 10px; text-align: left; vertical-align: top; }}
-  th {{ background: #1a1a1a; color: #fff; position: sticky; top: 0; }}
+  th {{ background: #1a1a1a; color: #fff; position: sticky; top: 0; cursor: pointer; user-select: none; }}
+  th:hover {{ background: #333; }}
+  th.asc::after {{ content: " \\25B2"; }}
+  th.desc::after {{ content: " \\25BC"; }}
   tr:nth-child(even) {{ background: #f7f7f7; }}
+  td.mine:not(:empty) {{ color: #0a7d23; }}
   a {{ color: #0066cc; }}
   .warn {{ color: #c00; font-weight: bold; cursor: help; }}
 </style>
@@ -208,16 +274,65 @@ def render_html(rows: list[dict], region: str) -> str:
   Region: <strong>{region}</strong> &middot; {len(rows)} films &middot;
   generated {generated}.<br>
   Prices aren't provided by TMDB &mdash; click <em>Where to watch</em> for live rent/buy prices.
-  A <span class="warn">?</span> marks a film whose year/director didn't fully match.
+  A <span class="warn">?</span> marks a film whose year/director didn't fully match.<br>
+  {subscribed_note}
+</p>
+<p class="controls">
+  <label><input type="checkbox" id="onlyMine" onclick="applyFilter()"> Only show films on my services</label>
+  &middot; click any column header to sort.
 </p>
 <table>
 <thead>
-<tr><th>Title</th><th>Director</th><th>Year</th><th>Streaming</th><th>Rent</th><th>Buy</th><th>Watch</th></tr>
+<tr>
+  <th onclick="sortTable(0)">Spine #</th>
+  <th onclick="sortTable(1)">Title</th>
+  <th onclick="sortTable(2)">Director</th>
+  <th onclick="sortTable(3)">Year</th>
+  <th onclick="sortTable(4)">Streaming</th>
+  <th onclick="sortTable(5)">Rent</th>
+  <th onclick="sortTable(6)">Buy</th>
+  <th onclick="sortTable(7)">On my services</th>
+  <th onclick="sortTable(8)">Watch</th>
+</tr>
 </thead>
 <tbody>
 {chr(10).join(body)}
 </tbody>
 </table>
+<script>
+function applyFilter() {{
+  var only = document.getElementById('onlyMine').checked;
+  document.querySelectorAll('tbody tr').forEach(function (tr) {{
+    tr.style.display = (only && tr.dataset.mine !== '1') ? 'none' : '';
+  }});
+}}
+function cellKey(tr, col) {{
+  var cell = tr.children[col];
+  var d = cell.getAttribute('data-sort');
+  return (d !== null) ? d : cell.textContent.trim();
+}}
+function sortTable(col) {{
+  var tbody = document.querySelector('tbody');
+  var rows = Array.prototype.slice.call(tbody.querySelectorAll('tr'));
+  var headers = document.querySelectorAll('thead th');
+  var th = headers[col];
+  var asc = th.dataset.asc !== 'true';
+  headers.forEach(function (h) {{ h.removeAttribute('data-asc'); h.classList.remove('asc', 'desc'); }});
+  th.dataset.asc = asc;
+  th.classList.add(asc ? 'asc' : 'desc');
+  var numeric = rows.every(function (tr) {{ var k = cellKey(tr, col); return k === '' || !isNaN(parseFloat(k)); }});
+  rows.sort(function (a, b) {{
+    var ka = cellKey(a, col), kb = cellKey(b, col);
+    if (numeric) {{
+      var na = (ka === '' ? Infinity : parseFloat(ka));
+      var nb = (kb === '' ? Infinity : parseFloat(kb));
+      return asc ? na - nb : nb - na;
+    }}
+    return asc ? ka.localeCompare(kb) : kb.localeCompare(ka);
+  }});
+  rows.forEach(function (tr) {{ tbody.appendChild(tr); }});
+}}
+</script>
 </body>
 </html>
 """
@@ -269,7 +384,9 @@ def main() -> None:
         resolved = list(pool.map(resolve_one, films))
 
     save_cache(cache)
-    rows = [r for r in resolved if r]
+    # Re-attach the Spine # from the CSV (it's not part of the cached TMDB record).
+    rows = [{**record, "spine": film.get("spine", "")}
+            for film, record in zip(films, resolved) if record]
     print(f"Resolved {len(rows)}/{len(films)} films "
           f"({sum(1 for r in rows if not r['validated'])} with weak matches).")
 
@@ -285,9 +402,22 @@ def main() -> None:
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         rows = list(pool.map(add_providers, rows))
 
+    # --- Update the list of selectable services from what we actually saw ---
+    services_doc = load_services()
+    seen = sorted({p["provider_name"]
+                   for r in rows for p in r["providers"].get("flatrate", [])})
+    update_services(services_doc, seen)
+    save_services(services_doc)
+    subscribed = {name for name, on in services_doc.get("services", {}).items() if on}
+    if subscribed:
+        print(f"Matching against {len(subscribed)} subscribed service(s): "
+              f"{', '.join(sorted(subscribed))}.")
+    else:
+        print(f"No services selected yet -- set some to true in {SERVICES_PATH} and re-run.")
+
     # --- Write the report ---
     with open(args.out, "w", encoding="utf-8") as handle:
-        handle.write(render_html(rows, args.region))
+        handle.write(render_html(rows, args.region, subscribed))
     print(f"Wrote {args.out} ({len(rows)} films).")
 
 

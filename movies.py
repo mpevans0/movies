@@ -16,7 +16,7 @@ import sys
 import requests
 from dotenv import load_dotenv
 
-API_BASE = "https://api.themoviedb.org/3"
+API_V3 = "https://api.themoviedb.org/3"
 
 
 def search_movie(session: requests.Session, title: str, year: str | None = None) -> dict | None:
@@ -25,7 +25,7 @@ def search_movie(session: requests.Session, title: str, year: str | None = None)
     if year:
         params["year"] = year
 
-    response = session.get(f"{API_BASE}/search/movie", params=params, timeout=10)
+    response = session.get(f"{API_V3}/search/movie", params=params, timeout=10)
     response.raise_for_status()
     results = response.json()["results"]
     return results[0] if results else None
@@ -34,7 +34,7 @@ def search_movie(session: requests.Session, title: str, year: str | None = None)
 def fetch_details(session: requests.Session, movie_id: int) -> dict:
     """Fetch full movie details, including credits (for the director)."""
     params = {"append_to_response": "credits"}
-    response = session.get(f"{API_BASE}/movie/{movie_id}", params=params, timeout=10)
+    response = session.get(f"{API_V3}/movie/{movie_id}", params=params, timeout=10)
     response.raise_for_status()
     return response.json()
 
@@ -45,7 +45,7 @@ def fetch_providers(session: requests.Session, movie_id: int, region: str = "US"
     TMDB returns provider *names* only -- no prices -- plus a 'link' to a
     JustWatch-powered page where live prices are shown.
     """
-    response = session.get(f"{API_BASE}/movie/{movie_id}/watch/providers", timeout=10)
+    response = session.get(f"{API_V3}/movie/{movie_id}/watch/providers", timeout=10)
     response.raise_for_status()
     return response.json().get("results", {}).get(region, {})
 
